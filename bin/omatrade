@@ -63,14 +63,29 @@ NEWS_NOTIFY_URGENCY = 1
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 
+class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """The endpoints we call answer directly; a redirect is not an answer.
+    urllib's own handler drains a redirect's whole body before following it,
+    outside MAX_RESPONSE_BYTES, so refuse every 3xx without reading a byte."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused: {msg}", headers, None)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+HTTP = urllib.request.build_opener(RefuseRedirect)
+
+
 def http_json(url, body=None, timeout=6):
-    headers = {"Origin": TV_ORIGIN, "User-Agent": "omatrade/0.3.3"}
+    headers = {"Origin": TV_ORIGIN, "User-Agent": "omatrade/0.3.4"}
     data = None
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with HTTP.open(request, timeout=timeout) as response:
         raw = response.read(MAX_RESPONSE_BYTES + 1)
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ValueError(f"response over {MAX_RESPONSE_BYTES} bytes")
