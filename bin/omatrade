@@ -45,8 +45,9 @@ TV_QUOTE_TTL_SEC = 10
 TV_NEWS_TTL_SEC = 5 * 60
 # A response over this is not an answer to the question asked: refuse it
 # rather than buffer whatever an endpoint sends. Callers already treat a
-# failure here like an unreachable network and keep the cache.
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# failure here like an unreachable network and keep the cache. The largest
+# seen is a quarter of a megabyte, and a dozen can be on their way at once.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 # The most a request may take from start to finish, however it spends it.
 FETCH_TIMEOUT_SEC = 8
 # News is fetched per symbol, so a long watchlist would be a lot of requests.
@@ -125,7 +126,7 @@ def start_json(url, body=None, timeout=FETCH_TIMEOUT_SEC):
     import urllib.request
     import zlib
 
-    headers = {"Origin": TV_ORIGIN, "User-Agent": "omatrade/0.4.0", "Accept-Encoding": "gzip"}
+    headers = {"Origin": TV_ORIGIN, "User-Agent": "omatrade/0.4.1", "Accept-Encoding": "gzip"}
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -138,8 +139,8 @@ def start_json(url, body=None, timeout=FETCH_TIMEOUT_SEC):
     def run():
         try:
             with client.open(request, timeout=timeout) as response:
-                outcome.append((json.loads(read_body(response, deadline)), None))
-        except (http.client.HTTPException, zlib.error, RecursionError) as e:
+                outcome.append((read_body(response, deadline), None))
+        except (http.client.HTTPException, zlib.error) as e:
             outcome.append((None, ValueError(f"unreadable response: {e or type(e).__name__}")))
         except Exception as e:
             outcome.append((None, e))
@@ -151,10 +152,15 @@ def start_json(url, body=None, timeout=FETCH_TIMEOUT_SEC):
         thread.join(max(0, deadline - time.monotonic()))
         if not outcome:
             raise TimeoutError("timed out")
-        value, error = outcome[0]
+        answer, error = outcome[0]
         if error is not None:
             raise error
-        return value
+        # Parsed here, one answer at a time, and not on the threads: parsed, it
+        # can take twenty times the memory.
+        try:
+            return json.loads(answer)
+        except RecursionError as e:
+            raise ValueError(f"unreadable response: {e}")
 
     return finish
 
@@ -180,8 +186,15 @@ def rows_in(answer, key):
     return [row for row in rows if isinstance(row, dict)]
 
 
+# Control characters, and halves of a surrogate pair. JSON can carry both, and
+# no program can be started with them in its arguments.
+UNSENDABLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
 def clean_text(value, limit=300):
-    return " ".join(value[:limit * 4].split())[:limit] if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(UNSENDABLE_RE.sub(" ", value[:limit * 4]).split())[:limit]
 
 
 def clean_number(value):
@@ -501,10 +514,12 @@ def tv_move(symbol, before=None, after=None, section=None):
 
 def safe_url(url):
     """Only https links leave this program: a story link comes from a third
-    party, and xdg-open would hand any other scheme to whatever handles it."""
+    party, and xdg-open would hand any other scheme to whatever handles it.
+    Nor does one that is no link at all, by its length or what is in it."""
     import urllib.parse
     try:
-        if isinstance(url, str) and urllib.parse.urlsplit(url).scheme == "https":
+        if (isinstance(url, str) and len(url) <= 2000 and url.isprintable()
+                and urllib.parse.urlsplit(url).scheme == "https"):
             return url
     except ValueError:
         pass
@@ -900,9 +915,12 @@ def send_notification(item):
     # dismissed, and the bar poll that sent it must not wait with it.
     script = 'choice=$("$@"); [ "$choice" = open ] && xdg-open "$OMATRADE_URL" >/dev/null 2>&1'
     env = dict(os.environ, OMATRADE_URL=safe_url(item["url"]))
-    subprocess.Popen(["sh", "-c", script, "notify"] + cmd, env=env,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        subprocess.Popen(["sh", "-c", script, "notify"] + cmd, env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, ValueError):
+        pass  # A notification that cannot be sent is no reason to show no prices.
 
 
 def poke_bar():

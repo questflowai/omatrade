@@ -352,6 +352,35 @@ class Notification(unittest.TestCase):
         self.assertEqual(env["OMATRADE_URL"], "https://www.tradingview.com/news/")
 
 
+    def test_a_story_can_always_be_handed_to_another_program(self):
+        for fields in (
+            {"title": "a\0b"},
+            {"title": "half a pair \ud83d"},
+            {"title": "\x1b[31mred\x07"},
+            {"source": "a\0b"},
+            {"source": "", "provider": "\udc00"},
+            {"relatedSymbols": [{"symbol": "X:\0"}, {"symbol": "X:\ud800"}]},
+            {"storyPath": "/news/" + "x" * 200_000},
+            {"storyPath": "/news/a\0b"},
+            {"storyPath": "/news/\ud800"},
+        ):
+            with self.subTest(fields=ascii(fields)[:60]):
+                kept = omatrade.read_story(story("s", NOON, **fields))
+                for text in (kept["title"], kept["source"], kept["url"], *kept["related"]):
+                    self.assertTrue(text.isprintable(), ascii(text[:60]))
+                    self.assertLessEqual(len(text), 2000)
+
+    def test_one_that_cannot_be_sent_does_not_end_the_poll(self):
+        item = {"symbols": [], "source": "Reuters", "title": "Up", "url": ""}
+        for failure in (OSError("no more processes"), ValueError("embedded null byte")):
+            with (
+                self.subTest(failure=failure),
+                mock.patch("shutil.which", return_value="/usr/bin/notify-send"),
+                mock.patch.object(subprocess, "Popen", side_effect=failure),
+            ):
+                omatrade.send_notification(item)
+
+
 class Edits(Desktop):
     def test_the_bar_gets_its_edit_written_and_nothing_else(self):
         for args in (

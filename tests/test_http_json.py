@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from unittest import mock
 
 from cli import omatrade
 
@@ -140,6 +141,19 @@ class HttpJsonLimits(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 answer()
         self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_answers_are_parsed_one_at_a_time(self):
+        parsed_on = []
+
+        def loads(text):
+            parsed_on.append(threading.current_thread())
+            return {}
+
+        waiting = [omatrade.start_json(self.base + "/ok") for _ in range(6)]
+        with mock.patch.object(omatrade.json, "loads", loads):
+            for answer in waiting:
+                answer()
+        self.assertEqual(parsed_on, [threading.current_thread()] * 6)
 
     def test_broken_responses_are_errors_callers_handle(self):
         for path in ("/bad-gzip", "/cut-short", "/not-http", "/deep"):
