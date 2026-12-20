@@ -1,4 +1,4 @@
-#!/usr/bin/env -S python3 -I
+#!/usr/bin/env -S python3 -IS
 """omatrade — Questflow on the Omarchy desktop.
 
 Three lists, in the order you reach for them: your TradingView watchlist, the
@@ -10,23 +10,17 @@ Watchlist quotes and news are live, from TradingView's public endpoints.
 Positions are demo data until Questflow sign-in ships.
 """
 
-import argparse
-import concurrent.futures
-import hashlib
 import json
 import math
 import os
-import random
 import re
-import shutil
-import subprocess
 import sys
 import time
-import tomllib
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
+
+# The rest is imported by the functions that use it. The bar runs this once a
+# minute for as long as the desktop is up, and loading modules that run never
+# touched was most of what it cost.
 
 APP = "omatrade"
 PLUGIN_ID = "questflow.omatrade"
@@ -45,64 +39,174 @@ TV_SCAN_URL = "https://scanner.tradingview.com/global/scan"
 TV_SEARCH_URL = "https://symbol-search.tradingview.com/symbol_search/v3/"
 TV_NEWS_URL = "https://news-headlines.tradingview.com/v2/headlines"
 TV_CHART_URL = TV_ORIGIN + "/chart/?symbol="
-TV_QUOTE_TTL_SEC = 45
+# Under the shortest refresh the bar can be set to (15 s), so every poll of
+# its own is live and only a burst of them shares an answer.
+TV_QUOTE_TTL_SEC = 10
 TV_NEWS_TTL_SEC = 5 * 60
 # A response over this is not an answer to the question asked: refuse it
-# rather than buffer whatever an endpoint sends. The socket timeout bounds
-# how long a read may take, never how many bytes arrive. Callers already
-# treat a failure here like an unreachable network and keep the cache.
+# rather than buffer whatever an endpoint sends. Callers already treat a
+# failure here like an unreachable network and keep the cache.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-# News is fetched per symbol, so a long watchlist would be a long wait. The
-# first few are the ones you put at the top for a reason.
+# The most a request may take from start to finish, however it spends it.
+FETCH_TIMEOUT_SEC = 8
+# News is fetched per symbol, so a long watchlist would be a lot of requests.
+# The first few are the ones you put at the top for a reason.
 NEWS_SYMBOLS = 12
 NEWS_ITEMS = 30
 # TradingView marks breaking stories urgency 1; those, and only those, are
-# worth interrupting someone for.
+# worth interrupting someone for, and only a few at a time.
 NEWS_NOTIFY_URGENCY = 1
+NEWS_NOTIFY_MAX = 3
+# A story can reach the feed this long after it was published: TradingView
+# serves headlines from a cache of its own, ten minutes at a time.
+NEWS_LATE_SEC = 30 * 60
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 
-class RefuseRedirect(urllib.request.HTTPRedirectHandler):
-    """The endpoints we call answer directly; a redirect is not an answer.
-    urllib's own handler drains a redirect's whole body before following it,
-    outside MAX_RESPONSE_BYTES, so refuse every 3xx without reading a byte."""
+def http_client():
+    """The one client a run shares: building it loads the system's certificates,
+    too slow to repeat for every request. Call it before starting threads."""
+    global _http_client
+    if _http_client is None:
+        import urllib.error
+        import urllib.request
 
-    def http_error_302(self, req, fp, code, msg, headers):
-        fp.close()
-        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused: {msg}", headers, None)
+        class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+            """The endpoints we call answer directly; a redirect is not an answer.
+            urllib's own handler drains a redirect's whole body before following
+            it, outside MAX_RESPONSE_BYTES, so refuse every 3xx without reading a
+            byte."""
 
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+            def http_error_302(self, req, fp, code, msg, headers):
+                fp.close()
+                raise urllib.error.HTTPError(req.full_url, code, f"redirect refused: {msg}", headers, None)
+
+            http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+        _http_client = urllib.request.build_opener(RefuseRedirect)
+    return _http_client
 
 
-HTTP = urllib.request.build_opener(RefuseRedirect)
+_http_client = None
 
 
-def http_json(url, body=None, timeout=6):
-    headers = {"Origin": TV_ORIGIN, "User-Agent": "omatrade/0.3.5"}
+def read_body(response, deadline):
+    """The body, unpacked. Bounded by MAX_RESPONSE_BYTES both as it arrives and
+    as it unpacks: a few kilobytes of gzip can hold gigabytes."""
+    import zlib
+    packed = response.headers.get("Content-Encoding", "").strip().lower() == "gzip"
+    unpacker = zlib.decompressobj(wbits=31) if packed else None
+    parts, received, size = [], 0, 0
+    while chunk := response.read1(64 * 1024):
+        received += len(chunk)
+        if unpacker:
+            chunk = unpacker.decompress(chunk, MAX_RESPONSE_BYTES + 1 - size)
+        size += len(chunk)
+        if max(received, size) > MAX_RESPONSE_BYTES:
+            raise ValueError(f"response over {MAX_RESPONSE_BYTES} bytes")
+        if time.monotonic() > deadline:
+            raise TimeoutError("timed out")
+        parts.append(chunk)
+    return b"".join(parts)
+
+
+def start_json(url, body=None, timeout=FETCH_TIMEOUT_SEC):
+    """Send a request now and return the function that waits for its JSON, so
+    several can be in flight at once.
+
+    `timeout` covers the whole request. A socket timeout starts over with every
+    byte that arrives, so it never ends a response that trickles in, and
+    looking up the host name has no timeout at all. So the request runs on a
+    thread, and when the clock runs out it is abandoned there: a daemon thread
+    does not keep the process alive."""
+    import http.client
+    import threading
+    import urllib.request
+    import zlib
+
+    headers = {"Origin": TV_ORIGIN, "User-Agent": "omatrade/0.4.0", "Accept-Encoding": "gzip"}
     data = None
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, headers=headers)
-    with HTTP.open(request, timeout=timeout) as response:
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
-    if len(raw) > MAX_RESPONSE_BYTES:
-        raise ValueError(f"response over {MAX_RESPONSE_BYTES} bytes")
-    return json.loads(raw)
+    client = http_client()
+    deadline = time.monotonic() + timeout
+    outcome = []
+
+    def run():
+        try:
+            with client.open(request, timeout=timeout) as response:
+                outcome.append((json.loads(read_body(response, deadline)), None))
+        except (http.client.HTTPException, zlib.error, RecursionError) as e:
+            outcome.append((None, ValueError(f"unreadable response: {e or type(e).__name__}")))
+        except Exception as e:
+            outcome.append((None, e))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+
+    def finish():
+        thread.join(max(0, deadline - time.monotonic()))
+        if not outcome:
+            raise TimeoutError("timed out")
+        value, error = outcome[0]
+        if error is not None:
+            raise error
+        return value
+
+    return finish
+
+
+def http_json(url, body=None, timeout=FETCH_TIMEOUT_SEC):
+    return start_json(url, body, timeout)()
 
 
 def reason(e):
-    return str(getattr(e, "reason", e))
+    return str(getattr(e, "reason", None) or e)
+
+
+# ── Checking what came back ──────────────────────────────────────────────────
+#
+# These endpoints are unofficial and can change without notice. A field that is
+# not what it should be reads as missing, so one odd row costs that row and
+# not the whole poll.
+
+def rows_in(answer, key):
+    rows = answer.get(key) if isinstance(answer, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("unexpected response")
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def clean_text(value, limit=300):
+    return " ".join(value[:limit * 4].split())[:limit] if isinstance(value, str) else ""
+
+
+def clean_number(value):
+    """A finite number, or None: JSON also reads NaN, Infinity and integers no
+    float can hold, and the panel can read none of them back."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if abs(value) < 1e300 else None
 
 
 # ── State ────────────────────────────────────────────────────────────────────
 
-def load_json(path, default):
+def load_json(path):
+    """One of our own files, or an empty dict when it is missing or unreadable."""
     try:
-        return json.loads(path.read_text())
+        value = json.loads(path.read_text())
     except (OSError, ValueError):
-        return default
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def is_fresh(at, ttl):
+    """Younger than `ttl`. A time still to come, left by a clock since put
+    right, is not fresh: it would otherwise hold until the clock caught up."""
+    return 0 <= time.time() - at < ttl
 
 
 def private_dir(path):
@@ -113,14 +217,19 @@ def private_dir(path):
 
 def private_write(path, text):
     """Write a file only its owner can read: the watchlist and caches say what
-    someone trades. Atomic, and an existing looser file ends up 0600 too."""
+    someone trades. Atomic, and an existing looser file ends up 0600 too. The
+    bar and a terminal can both be writing, so each has its own temporary file."""
     private_dir(path.parent)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        os.fchmod(f.fileno(), 0o600)
-        f.write(text)
-    tmp.replace(path)
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def save_json(path, value):
@@ -128,7 +237,7 @@ def save_json(path, value):
 
 
 def load_state():
-    return load_json(STATE_DIR / "state.json", {})
+    return load_json(STATE_DIR / "state.json")
 
 
 def save_state(state):
@@ -196,71 +305,89 @@ def write_tv_list(sections):
     private_write(TV_WATCHLIST, format_tv_list(sections))
 
 
-def tv_quotes(symbols):
-    """Quotes by symbol, from cache when fresh, stale cache when offline."""
+def start_quotes(symbols):
+    """Ask for quotes now. The function returned waits for them and gives
+    (quotes by symbol, error): from the cache when it is fresh, and the last
+    ones known when TradingView cannot be reached."""
     cache_path = STATE_DIR / "tv-quotes.json"
-    cache = load_json(cache_path, {})
+    cache = load_json(cache_path)
     have = cache.get("quotes", {})
     known = set(have) | set(cache.get("missing", []))
-    if cache.get("at", 0) > time.time() - TV_QUOTE_TTL_SEC and known >= set(symbols):
-        return have, ""
-    try:
-        rows = http_json(TV_SCAN_URL, {
-            "symbols": {"tickers": symbols},
-            "columns": ["close", "change", "change_abs", "description", "currency", "type"],
-        }).get("data", [])
-    except (OSError, ValueError) as e:
-        return have, f"TradingView unreachable ({reason(e)}), showing last quotes"
-    quotes = {}
-    for row in rows:
-        close, pct, change, name, currency, kind = (row.get("d") or [None] * 6)[:6]
-        quotes[row["s"].upper()] = {"last": close, "changePct": pct, "change": change,
-                                    "name": name, "currency": currency, "type": kind}
-    save_json(cache_path, {"at": time.time(), "quotes": quotes,
-                           "missing": [s for s in symbols if s not in quotes]})
-    return quotes, ""
+    if not symbols or (is_fresh(cache.get("at", 0), TV_QUOTE_TTL_SEC) and known >= set(symbols)):
+        return lambda: (have, "")
+    answer = start_json(TV_SCAN_URL, {
+        "symbols": {"tickers": symbols},
+        "columns": ["close", "change", "change_abs", "description", "currency", "type"],
+    })
+
+    def finish():
+        try:
+            rows = rows_in(answer(), "data")
+        except (OSError, ValueError) as e:
+            return have, f"TradingView unreachable ({reason(e)}), showing last quotes"
+        quotes = {}
+        for row in rows:
+            symbol, values = clean_text(row.get("s")).upper(), row.get("d")
+            if not symbol or not isinstance(values, list):
+                continue
+            close, pct, change, name, currency, kind = (values + [None] * 6)[:6]
+            quotes[symbol] = {"last": clean_number(close), "changePct": clean_number(pct),
+                              "change": clean_number(change), "name": clean_text(name),
+                              "currency": clean_text(currency), "type": clean_text(kind)}
+        save_json(cache_path, {"at": time.time(), "quotes": quotes,
+                               "missing": [s for s in symbols if s not in quotes]})
+        return quotes, ""
+
+    return finish
 
 
 def tv_url(symbol):
+    import urllib.parse
     return TV_CHART_URL + urllib.parse.quote(symbol, safe="")
 
 
-def tradingview_watchlist():
+def start_watchlist():
+    """The watchlist with its quotes, asked for now and ready when the function
+    returned is called."""
     sections, source = tv_sections()
-    symbols = [sym for sec in sections for sym in sec["symbols"]]
-    quotes, error = tv_quotes(symbols) if symbols else ({}, "")
-    out = []
-    for sec in sections:
-        entries = []
-        for sym in sec["symbols"]:
-            q = quotes.get(sym, {})
-            exchange, _, ticker = sym.partition(":")
-            entries.append({
-                "symbol": sym,
-                "display": ticker,
-                "exchange": exchange,
-                "name": q.get("name") or "",
-                "last": q.get("last"),
-                "change": q.get("change"),
-                "changePct": q.get("changePct"),
-                "currency": q.get("currency") or "",
-                "found": bool(q),
-                "url": tv_url(sym),
-            })
-        out.append({"name": sec["name"], "entries": entries})
-    return {"source": source, "path": str(TV_WATCHLIST), "sections": out, "error": error}
+    quotes_in = start_quotes([sym for sec in sections for sym in sec["symbols"]])
+
+    def finish():
+        quotes, error = quotes_in()
+        out = []
+        for sec in sections:
+            entries = []
+            for sym in sec["symbols"]:
+                q = quotes.get(sym, {})
+                exchange, _, ticker = sym.partition(":")
+                entries.append({
+                    "symbol": sym,
+                    "display": ticker,
+                    "exchange": exchange,
+                    "name": q.get("name") or "",
+                    "last": q.get("last"),
+                    "change": q.get("change"),
+                    "changePct": q.get("changePct"),
+                    "currency": q.get("currency") or "",
+                    "found": bool(q),
+                    "url": tv_url(sym),
+                })
+            out.append({"name": sec["name"], "entries": entries})
+        return {"source": source, "path": str(TV_WATCHLIST), "sections": out, "error": error}
+
+    return finish
 
 
 def tv_search(text, limit=8):
+    import urllib.parse
     query = urllib.parse.urlencode({
         "text": text, "hl": 0, "exchange": "", "lang": "en",
         "search_type": "undefined", "domain": "production", "sort_by_country": "US",
     })
-    rows = http_json(f"{TV_SEARCH_URL}?{query}").get("symbols", [])
     out, seen = [], set()
-    for row in rows:
-        exchange = row.get("prefix") or row.get("exchange") or ""
-        ticker = row.get("symbol", "")
+    for row in rows_in(http_json(f"{TV_SEARCH_URL}?{query}"), "symbols"):
+        exchange = clean_text(row.get("prefix")) or clean_text(row.get("exchange"))
+        ticker = clean_text(row.get("symbol"))
         # Bonds swamp a company search and nobody watches them from a bar.
         if not exchange or not ticker or row.get("type") == "bond":
             continue
@@ -272,8 +399,8 @@ def tv_search(text, limit=8):
             "symbol": full,
             "display": ticker,
             "exchange": exchange,
-            "name": row.get("description", ""),
-            "type": row.get("type", ""),
+            "name": clean_text(row.get("description")),
+            "type": clean_text(row.get("type")),
         })
         if len(out) >= limit:
             break
@@ -375,56 +502,111 @@ def tv_move(symbol, before=None, after=None, section=None):
 def safe_url(url):
     """Only https links leave this program: a story link comes from a third
     party, and xdg-open would hand any other scheme to whatever handles it."""
-    if isinstance(url, str) and urllib.parse.urlsplit(url).scheme == "https":
-        return url
+    import urllib.parse
+    try:
+        if isinstance(url, str) and urllib.parse.urlsplit(url).scheme == "https":
+            return url
+    except ValueError:
+        pass
     return TV_ORIGIN + "/news/"
 
 
-def fetch_headlines(symbol):
-    query = urllib.parse.urlencode({"client": "web", "lang": "en", "symbol": symbol})
-    return symbol, http_json(f"{TV_NEWS_URL}?{query}", timeout=8).get("items", [])
+def read_story(item):
+    """A headline as it is kept, or None without the two things one needs."""
+    story_id, title = clean_text(item.get("id")), clean_text(item.get("title"))
+    if not story_id or not title:
+        return None
+    path, urgency = item.get("storyPath"), clean_number(item.get("urgency"))
+    related = item.get("relatedSymbols")
+    related = [clean_text(r.get("symbol")) for r in related if isinstance(r, dict)] if isinstance(related, list) else []
+    return {
+        "id": story_id,
+        "title": title,
+        "source": clean_text(item.get("source"), 80) or clean_text(item.get("provider"), 80),
+        "published": clean_number(item.get("published")) or 0,
+        "urgency": 2 if urgency is None else urgency,
+        "related": [symbol for symbol in related if symbol],
+        "url": safe_url(TV_ORIGIN + path if isinstance(path, str) and path.startswith("/") else item.get("link")),
+    }
 
 
-def news(symbols):
+def newest_first(stories):
+    return sorted(stories, key=lambda story: story["published"], reverse=True)[:NEWS_ITEMS]
+
+
+def start_news(symbols):
+    """Ask for headlines now. The function returned waits for them and gives
+    (stories newest first, when they were fetched, error).
+
+    Kept per symbol, so adding one fetches one, and reordering or removing
+    fetches nothing."""
+    import urllib.parse
+
     symbols = symbols[:NEWS_SYMBOLS]
     cache_path = STATE_DIR / "news.json"
-    cache = load_json(cache_path, {})
-    key = ",".join(symbols)
-    if cache.get("key") == key and cache.get("at", 0) > time.time() - TV_NEWS_TTL_SEC:
-        return cache.get("items", []), ""
+    cached = load_json(cache_path).get("feeds", {})
+    feeds = {s: cached[s] for s in symbols if s in cached}
+    asked = {}
+    for symbol in symbols:
+        if symbol not in feeds or not is_fresh(feeds[symbol]["at"], TV_NEWS_TTL_SEC):
+            query = urllib.parse.urlencode({"client": "web", "lang": "en", "symbol": symbol})
+            asked[symbol] = start_json(f"{TV_NEWS_URL}?{query}")
 
-    raw, failures = [], 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        for future in concurrent.futures.as_completed([pool.submit(fetch_headlines, s) for s in symbols]):
+    def finish():
+        answered = 0
+        for symbol, answer in asked.items():
             try:
-                raw.extend(future.result()[1])
+                rows = rows_in(answer(), "items")
             except (OSError, ValueError):
-                failures += 1
-    if symbols and failures == len(symbols):
-        return cache.get("items", []), "TradingView news unreachable, showing last headlines"
+                continue
+            answered += 1
+            feeds[symbol] = {"at": time.time(),
+                             "stories": newest_first(filter(None, map(read_story, rows)))}
+        if answered:
+            save_json(cache_path, {"feeds": feeds})
 
-    watched = {s: s.split(":")[-1] for s in symbols}
-    items, seen = [], set()
-    for item in sorted(raw, key=lambda i: i.get("published", 0), reverse=True):
-        if item.get("id") in seen or not item.get("title"):
-            continue
-        seen.add(item["id"])
-        related = [r.get("symbol", "") for r in item.get("relatedSymbols", [])]
-        tickers = [watched[s] for s in related if s in watched]
-        story = item.get("storyPath")
-        items.append({
-            "id": item["id"],
-            "title": item["title"],
-            "source": item.get("source") or item.get("provider", ""),
-            "published": item.get("published", 0),
-            "urgency": item.get("urgency", 2),
-            "symbols": tickers or [r.split(":")[-1] for r in related[:2]],
-            "url": safe_url(TV_ORIGIN + story if story and story.startswith("/") else item.get("link")),
-        })
-        if len(items) >= NEWS_ITEMS:
-            break
-    save_json(cache_path, {"at": time.time(), "key": key, "items": items})
-    return items, ""
+        tickers = {s: s.partition(":")[2] for s in symbols}
+        merged = {story["id"]: story for s in symbols if s in feeds for story in feeds[s]["stories"]}
+        items = [{
+            "id": story["id"],
+            "title": story["title"],
+            "source": story["source"],
+            "published": story["published"],
+            "urgency": story["urgency"],
+            "symbols": [tickers[s] for s in story["related"] if s in tickers]
+                       or [s.split(":")[-1] for s in story["related"][:2]],
+            "url": story["url"],
+        } for story in newest_first(merged.values())]
+        failed = asked and not answered
+        return (items, max((feed["at"] for feed in feeds.values()), default=0),
+                "TradingView news unreachable, showing last headlines" if failed else "")
+
+    return finish
+
+
+def announce(items, fetched_at, notify):
+    """Notify on the breaking stories that came in since the last look, and
+    remember having looked. Each fetched list is looked at once.
+
+    The first list there ever was is history, not news. So is a story from
+    before the last look that was not on the list then: a symbol was added or
+    removed, and nothing just happened."""
+    state = load_state()
+    last = state.get("news")
+    last = last if isinstance(last, dict) and "at" in last and "told" in last else None
+    if not fetched_at or (last and last["at"] == fetched_at):
+        return
+    breaking = [item for item in items if item["urgency"] <= NEWS_NOTIFY_URGENCY]
+    told = last["told"] if last else []
+    if notify and last:
+        fresh = [item for item in breaking
+                 if item["id"] not in told and item["published"] > last["at"] - NEWS_LATE_SEC]
+        for item in reversed(fresh[:NEWS_NOTIFY_MAX]):
+            send_notification(item)
+    ids = [item["id"] for item in breaking]
+    state["news"] = {"at": fetched_at, "told": (ids + [i for i in told if i not in ids])[:200]}
+    state.pop("seenNews", None)
+    save_state(state)
 
 
 # ── Questflow (positions) ────────────────────────────────────────────────────
@@ -451,6 +633,8 @@ def logout():
 
 
 def seeded(*parts):
+    import hashlib
+    import random
     digest = hashlib.sha256("|".join(map(str, parts)).encode()).hexdigest()
     return random.Random(int(digest[:16], 16))
 
@@ -578,6 +762,9 @@ def totals(accounts):
 
 # ── Theme ────────────────────────────────────────────────────────────────────
 
+HEX_RE = re.compile(r"\s*#?[0-9a-fA-F]{6}")
+
+
 def hex_rgb(value):
     v = value.strip().lstrip("#")[:6]
     return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4))
@@ -616,12 +803,15 @@ def legible(color, ground, toward, minimum):
 
 
 def theme_colors():
+    import tomllib
     raw = {}
     try:
         raw = tomllib.loads((THEME_DIR / "colors.toml").read_text())
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError):
         pass
-    pick = lambda *keys, default: next((raw[k] for k in keys if isinstance(raw.get(k), str)), default)
+    # A theme can write a colour in a way this does not read: use the next one.
+    pick = lambda *keys, default: next(
+        (raw[k] for k in keys if isinstance(raw.get(k), str) and HEX_RE.match(raw[k])), default)
 
     bg = pick("background", "color0", default="#101315")
     fg = pick("foreground", "color7", default="#cacccc")
@@ -660,48 +850,52 @@ def tighten_existing():
                 os.chmod(f, 0o600)
 
 
-def summary(now, notify=False):
-    tighten_existing()
-    watchlist = tradingview_watchlist()
-    items, news_error = news(tv_symbols())
+def news_feed(items, error):
+    return {"items": items, "error": error}
 
-    state = load_state()
-    ids = [i["id"] for i in items]
-    # First run: what is already on the feed is history, not news.
-    seen = set(state.get("seenNews", ids))
-    if notify:
-        for item in reversed(items):
-            if item["id"] not in seen and item["urgency"] <= NEWS_NOTIFY_URGENCY:
-                send_notification(item)
-    seen.update(ids)
-    state["seenNews"] = [i for i in ids if i in seen] + [i for i in state.get("seenNews", []) if i not in ids][:200]
-    save_state(state)
 
+def positions(now):
     qf = questflow_status()
     accounts = demo_accounts(now) if qf["connected"] else []
     return {
-        "updatedAt": int(now * 1000),
-        "colors": theme_colors(),
         "questflow": qf,
         "mock": qf["connected"] and qf["demo"],
         "totals": totals(accounts) if accounts else None,
         "accounts": accounts,
+    }
+
+
+def summary(now, notify=False):
+    tighten_existing()
+    # Both are asked for before either is waited on.
+    watchlist_in, news_in = start_watchlist(), start_news(tv_symbols())
+    watchlist = watchlist_in()
+    items, fetched_at, error = news_in()
+    announce(items, fetched_at, notify)
+    return {
+        "updatedAt": int(now * 1000),
+        "colors": theme_colors(),
+        **positions(now),
         "watchlist": watchlist,
-        "news": {"items": items, "error": news_error},
+        "news": news_feed(items, error),
     }
 
 
 # ── Desktop ──────────────────────────────────────────────────────────────────
 
 def send_notification(item):
+    import shutil
+    import subprocess
     if not shutil.which("notify-send"):
         return
     title = (" · ".join(item["symbols"][:3]) + "  " if item["symbols"] else "") + item["source"]
+    # The body is markup: a headline about AT&T has to say so in it.
+    body = item["title"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     cmd = ["notify-send", "--app-name=Omatrade", "--urgency=normal",
            "--action=open=Read on TradingView", "--wait"]
     if ICON.exists():
         cmd.append(f"--icon={ICON}")
-    cmd += [title, item["title"]]
+    cmd += ["--", title, body]
     # Detached: --wait holds the process until the notification is clicked or
     # dismissed, and the bar poll that sent it must not wait with it.
     script = 'choice=$("$@"); [ "$choice" = open ] && xdg-open "$OMATRADE_URL" >/dev/null 2>&1'
@@ -712,6 +906,8 @@ def send_notification(item):
 
 
 def poke_bar():
+    import shutil
+    import subprocess
     if not shutil.which("omarchy-shell"):
         return
     try:
@@ -722,11 +918,13 @@ def poke_bar():
 
 
 def questflow_link(**params):
+    import urllib.parse
     query = urllib.parse.urlencode({**params, **QUESTFLOW_UTM})
     return f"{QUESTFLOW_URL.rstrip('/')}/?{query}"
 
 
 def open_url(url):
+    import subprocess
     subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -802,11 +1000,35 @@ def print_positions(data):
                   f"{fmt_money(p['pnl'], True):>13} {fmt_pct(p['pnlPct']):>9}")
 
 
+def print_summary(data):
+    print_watchlist(data["watchlist"])
+    print_news(data["news"])
+    print()
+    print_positions(data)
+
+
+def print_json(value):
+    # allow_nan off: better no answer than one the panel cannot read.
+    json.dump(value, sys.stdout, separators=(",", ":"), allow_nan=False)
+    print()
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # The bar's own poll. Loading argparse for two fixed words would be a
+    # quarter of what it costs.
+    if argv[:2] == ["summary", "--json"] and argv[2:] in ([], ["--notify"]):
+        print_json(summary(time.time(), notify="--notify" in argv))
+        return 0
+
+    import argparse
     parser = argparse.ArgumentParser(
         prog=APP, description="Questflow on the desktop: TradingView watchlist, trading news, positions.")
+    # The bar shows its own edits at once and refreshes after them, so it wants
+    # the file written and nothing else: no nudge back, no quotes to print.
+    parser.add_argument("--from-bar", action="store_true", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="cmd")
 
     p = sub.add_parser("summary", help="everything the bar shows")
@@ -848,15 +1070,12 @@ def main(argv=None):
 
     if cmd == "tv":
         return tv_main(args)
-    if cmd == "login":
-        login()
-        poke_bar()
-        print("Questflow sign-in is not live yet — connected demo accounts instead.")
-        return 0
-    if cmd == "logout":
-        logout()
-        poke_bar()
-        print("Disconnected from Questflow.")
+    if cmd in ("login", "logout"):
+        login() if cmd == "login" else logout()
+        if not args.from_bar:
+            poke_bar()
+            print("Questflow sign-in is not live yet — connected demo accounts instead."
+                  if cmd == "login" else "Disconnected from Questflow.")
         return 0
     if cmd == "open":
         target = args.target
@@ -864,23 +1083,14 @@ def main(argv=None):
                  questflow_link(q=target) if target else questflow_link())
         return 0
 
-    data = summary(time.time(), notify=getattr(args, "notify", False))
-    if getattr(args, "json", False):
-        if cmd == "news":
-            data = data["news"]
-        elif cmd == "positions":
-            data = {k: data[k] for k in ("questflow", "mock", "totals", "accounts")}
-        json.dump(data, sys.stdout, separators=(",", ":"))
-        print()
-    elif cmd == "news":
-        print_news(data["news"])
+    if cmd == "news":
+        items, _, error = start_news(tv_symbols())()
+        data, show = news_feed(items, error), print_news
     elif cmd == "positions":
-        print_positions(data)
+        data, show = positions(time.time()), print_positions
     else:
-        print_watchlist(data["watchlist"])
-        print_news(data["news"])
-        print()
-        print_positions(data)
+        data, show = summary(time.time(), notify=args.notify), print_summary
+    print_json(data) if args.json else show(data)
     return 0
 
 
@@ -894,13 +1104,11 @@ def tv_main(args):
             results = tv_search(args.text)
         except (OSError, ValueError) as e:
             if args.json:
-                json.dump({"results": [], "error": f"search failed ({reason(e)})"}, sys.stdout)
-                print()
+                print_json({"results": [], "error": f"search failed ({reason(e)})"})
                 return 0
             raise SystemExit(f"search failed ({reason(e)})")
         if args.json:
-            json.dump({"results": results, "error": ""}, sys.stdout, separators=(",", ":"))
-            print()
+            print_json({"results": results, "error": ""})
         else:
             for r in results:
                 print(f"{r['symbol']:<24} {r['type']:<10} {r['name']}")
@@ -918,13 +1126,11 @@ def tv_main(args):
             tv_move(args.symbol, before=args.before, after=args.after, section=args.section)
         else:
             tv_remove(args.symbol)
+        if args.from_bar:
+            return 0
         poke_bar()
-    wl = tradingview_watchlist()
-    if getattr(args, "json", False):
-        json.dump(wl, sys.stdout, separators=(",", ":"))
-        print()
-    else:
-        print_watchlist(wl)
+    wl = start_watchlist()()
+    print_json(wl) if getattr(args, "json", False) else print_watchlist(wl)
     return 0
 
 

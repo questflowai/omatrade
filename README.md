@@ -74,9 +74,14 @@ session. Export instead: in TradingView open the watchlist menu → **Export lis
 ## How it works
 
 `bin/omatrade` owns the data and derives the palette from the current Omarchy theme; the
-plugin (`Service.qml`, `Panel.qml`) polls `omatrade summary --json` and draws it. Quotes are
-cached for 45 seconds and news for 5 minutes; when offline the last data stays on screen
-with a note.
+plugin (`Service.qml`, `Panel.qml`) polls `omatrade summary --json` and draws it. It polls
+once a minute, or as often as you set in the widget's settings (15 seconds to 30 minutes),
+and not at all while the screen is locked (Omarchy 4.6 and later). News is fetched every
+5 minutes. A request that takes longer than 8 seconds is given up on, and when offline the
+last data stays on screen with a note.
+
+Breaking stories are announced once, three at most per refresh. What was already on the feed
+when you installed Omatrade or added a symbol is not.
 
 ## Privacy and security
 

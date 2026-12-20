@@ -1,7 +1,8 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
@@ -43,6 +44,7 @@ Panel {
   // and the row index the drop line sits above (watchRows.length is the end).
   property int dragFrom: -1
   property int dropIndex: -1
+  property string dragOrder: ""
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -56,7 +58,6 @@ Panel {
     property bool pendingAdd: false
     property var watchlist: null
     property var news: null
-    property var questflow: ({ connected: false })
     property bool connected: false
     property var totals: null
     property var accounts: []
@@ -64,17 +65,18 @@ Panel {
     property bool mock: false
     property var searchResults: []
     property string searchError: ""
+    property string searchAnswered: ""
     property bool searching: false
     property string lastError: ""
     property bool missing: false
     property bool refreshing: false
-    property double updatedAt: 0
     function refresh() {}
     function refreshIfStale() {}
     function search() {}
     function clearSearch() {}
     function addSymbol() {}
     function removeSymbol() {}
+    function moveSymbol() {}
     function connectQuestflow() {}
     function disconnectQuestflow() {}
     function openTradingView() {}
@@ -87,6 +89,25 @@ Panel {
     return ServiceHost.hostedService(bar)
   }
   readonly property var service: hostedService !== null ? hostedService : dummyService
+
+  // What the shell tells a widget and not its service.
+  Binding {
+    target: root.hostedService
+    property: "settings"
+    value: root.settings
+    when: root.hostedService !== null
+    restoreMode: Binding.RestoreNone
+  }
+  Binding {
+    target: root.hostedService
+    property: "paused"
+    // Not there before Omarchy 4.6, where it reads as unlocked.
+    value: !!(root.bar && root.bar.sessionLocked)
+    when: root.hostedService !== null
+    restoreMode: Binding.RestoreNone
+  }
+  onHostedServiceChanged: if (hostedService) hostedService.join(root)
+  Component.onDestruction: if (hostedService) hostedService.leave(root)
 
   readonly property var watchRows: Model.watchlistRows(service.watchlist)
   readonly property var searchRows: Model.searchRows(service.searchResults)
@@ -101,10 +122,12 @@ Panel {
   // Panel, unlike BarWidget, does not carry the bar's orientation itself.
   readonly property bool vertical: bar ? bar.vertical : false
 
-  readonly property var palette: Model.palette(service.colors, Commons.Color.popups.text, Commons.Color.popups.background)
-  readonly property color text: palette.text
-  readonly property color muted: palette.muted
-  readonly property color hover: palette.hover
+  readonly property var colors: Model.palette(service.colors, Commons.Color.popups.text, Commons.Color.popups.background)
+  readonly property color text: colors.text
+  readonly property color muted: colors.muted
+  readonly property color hover: colors.hover
+  // None at all when animations are turned off, from Omarchy 4.5 on.
+  readonly property int fade: typeof Style.duration === "function" ? Style.duration(90) : 90
 
   // The first quote on the watchlist: the tooltip, and the number the bar
   // wears so the top symbol's price is on screen without opening the panel.
@@ -129,8 +152,8 @@ Panel {
     onTriggered: root.now = Date.now()
   }
 
-  function colorFor(value) { return palette[Model.direction(value)] }
-  function tagFor(value) { return palette.tags[Model.direction(value)] }
+  function colorFor(value) { return colors[Model.direction(value)] }
+  function tagFor(value) { return colors.tags[Model.direction(value)] }
 
   function showView(name) {
     if (view === name) return
@@ -152,6 +175,19 @@ Panel {
     if (at < 0) at = delta > 0 ? 0 : picks.length - 1
     else at = Math.max(0, Math.min(picks.length - 1, at + delta))
     selectedIndex = picks[at]
+    // The first row brings the heading above it.
+    sheet.reveal(at === 0 ? 0 : selectedIndex, selectedIndex)
+  }
+
+  // The selection is a row, not a place in the list: a poll that adds a story
+  // above it must not leave Enter opening another one.
+  property string selectedKey: ""
+  onSelectedIndexChanged: selectedKey = Model.rowKey(rows[selectedIndex])
+  onRowsChanged: {
+    if (dragFrom >= 0 && Model.order(watchRows) !== dragOrder) dragCancel()
+    if (selectedIndex < 0) return
+    selectedIndex = Model.follow(rows, selectedKey, selectedIndex)
+    selectedKey = Model.rowKey(rows[selectedIndex])
   }
 
   function activate(row) {
@@ -172,17 +208,6 @@ Panel {
     var row = rows[selectedIndex]
     if (view !== "watchlist" || !row || row.header) return
     service.removeSymbol(row.symbol)
-    // Stay on the row below, which is now at this index.
-    Qt.callLater(function () {
-      var picks = Model.selectableIndexes(root.rows)
-      if (!picks.length) root.selectedIndex = -1
-      else if (picks.indexOf(root.selectedIndex) < 0) root.selectedIndex = picks[picks.length - 1]
-    })
-  }
-
-  function selectSymbol(symbol) {
-    for (var i = 0; i < watchRows.length; i++)
-      if (!watchRows[i].header && watchRows[i].symbol === symbol) { selectedIndex = i; return }
   }
 
   // Turn "drop above row `to`" into a move the CLI understands: next to the
@@ -199,8 +224,6 @@ Panel {
     else if (prev && !prev.header) service.moveSymbol(row.symbol, prev.symbol, true)
     else if (prev && prev.header) service.moveSymbol(row.symbol, "", false, prev.name)
     else if (next && next.header) service.moveSymbol(row.symbol, "", false, next.name)
-    else return
-    Qt.callLater(function () { root.selectSymbol(row.symbol) })
   }
 
   // One place up or down; across a heading it lands at the edge of the
@@ -215,30 +238,27 @@ Panel {
       if (rows[k].header) { crossed = true; continue }
       var after = delta > 0 ? !crossed : crossed
       service.moveSymbol(row.symbol, rows[k].symbol, after)
-      Qt.callLater(function () { root.selectSymbol(row.symbol) })
+      sheet.reveal(selectedIndex, selectedIndex)
       return
     }
   }
 
   function dragStart(i) {
+    dragOrder = Model.order(watchRows)
     dragFrom = i
     dropIndex = i
     selectedIndex = i
   }
 
-  function dragMove(y) {
-    var at = watchRows.length
-    for (var i = 0; i < watchRows.length; i++) {
-      var item = watchRepeater.itemAt(i)
-      if (item && y < item.y + item.height / 2) { at = i; break }
-    }
-    dropIndex = at
+  // The list changed under the drag: these are no longer the rows it was over.
+  function dragCancel() {
+    dragFrom = -1
+    dropIndex = -1
   }
 
   function dragEnd() {
     var from = dragFrom, to = dropIndex
-    dragFrom = -1
-    dropIndex = -1
+    dragCancel()
     if (from >= 0 && to >= 0) moveRow(from, to)
   }
 
@@ -246,23 +266,21 @@ Panel {
     if (view !== "watchlist") showView("watchlist")
     adding = true
     searchIndex = 0
-    searchField.text = ""
     service.clearSearch()
-    Qt.callLater(function () { searchField.forceActiveFocus() })
+    Qt.callLater(function () { if (root.adding) sheet.startSearch() })
   }
 
   function stopAdding() {
     if (!adding) return
     adding = false
-    searchDebounce.stop()
     service.clearSearch()
-    keyCatcher.forceActiveFocus()
+    sheet.stopSearch()
   }
 
   function commitAdd(index) {
     var picked = searchRows[index !== undefined ? index : searchIndex]
     if (!picked) return
-    service.addSymbol(picked.symbol)
+    service.addSymbol(picked)
     stopAdding()
     selectedIndex = -1
   }
@@ -280,6 +298,7 @@ Panel {
 
   onOpenedChanged: {
     if (!opened) {
+      dragCancel()
       stopAdding()
       return
     }
@@ -294,6 +313,7 @@ Panel {
 
   IpcHandler {
     target: "questflow.omatrade"
+    enabled: root.hostedService !== null && root.hostedService.panels[0] === root
 
     function open(): void { if (!root.gone) root.open() }
     function close(): void { root.close() }
@@ -303,12 +323,6 @@ Panel {
     function signals(): void { root.openOn("signals") }
     function positions(): void { root.openOn("positions") }
     function add(): void { root.openOn("watchlist", true) }
-  }
-
-  Timer {
-    id: searchDebounce
-    interval: 250
-    onTriggered: root.service.search(searchField.text)
   }
 
   WidgetButton {
@@ -358,16 +372,38 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: sheet.item as Item
     contentWidth: panel.fittedContentWidth(Style.space(390))
     contentHeight: panel.fittedContentHeight(
-      Math.min(top.implicitHeight + foot.implicitHeight + body.implicitHeight + Style.space(40),
-        Style.space(660)),
-      Style.space(660))
+      Math.min(sheet.content ? sheet.content.naturalHeight : 0, Style.space(660)), Style.space(660))
+
+    // Built the first time the panel opens and kept from then on. There is a
+    // panel on every monitor, and most of them are never opened.
+    Loader {
+      id: sheet
+      readonly property var content: item
+      readonly property bool wanted: root.opened
+      anchors.fill: parent
+      focus: true
+      active: false
+      sourceComponent: sheetContent
+      onWantedChanged: if (wanted) active = true
+      onLoaded: Qt.callLater(function () { if (!root.adding) sheet.content.forceActiveFocus() })
+
+      function reveal(first, last) { if (content) content.reveal(first, last) }
+      function startSearch() { if (content) content.startSearch() }
+      function stopSearch() { if (content) content.stopSearch() }
+    }
+  }
+
+  Component {
+    id: sheetContent
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      readonly property real naturalHeight: head.implicitHeight + foot.implicitHeight + body.implicitHeight + Style.space(40)
+
       // While adding, every key is the search field's: the catcher would
       // otherwise take Enter as "open the selected row" and j/k/h/l/x as
       // navigation, before the field ever saw them.
@@ -390,13 +426,64 @@ Panel {
         else if (text === "K") root.stepSymbol(-1)
       }
 
+      function startSearch() {
+        searchField.text = ""
+        searchDebounce.stop()
+        searchField.forceActiveFocus()
+      }
+
+      function stopSearch() {
+        searchDebounce.stop()
+        keyCatcher.forceActiveFocus()
+      }
+
+      Timer {
+        id: searchDebounce
+        interval: 250
+        onTriggered: root.service.search(searchField.text)
+      }
+
+      // Scroll just far enough to show the rows from `first` to `last`.
+      function reveal(first, last) {
+        var list = root.view === "signals" ? newsRepeater : (root.view === "positions" ? positionRepeater : watchRepeater)
+        var upper = list.itemAt(first), lower = list.itemAt(last)
+        if (!upper || !lower) return
+        var flick = listScroll.contentItem
+        flick.contentY = Math.min(upper.y, Math.max(flick.contentY, lower.y + lower.height - flick.height))
+      }
+
+      // Another list starts at its top, not where this one was scrolled to.
+      Connections {
+        target: root
+        function onViewChanged() { listScroll.contentItem.contentY = 0 }
+      }
+
+      // A row takes the selection when the pointer moves over it, and not when
+      // the arrows scroll it under a pointer that is lying still. In a drag the
+      // selection stays on the row being dragged.
+      property point pointer
+      function pointAt(index, at) {
+        if (at.x === pointer.x && at.y === pointer.y) return
+        pointer = at
+        if (root.dragFrom < 0) root.selectedIndex = index
+      }
+
+      function dragMove(y) {
+        var at = root.watchRows.length
+        for (var i = 0; i < root.watchRows.length; i++) {
+          var item = watchRepeater.itemAt(i)
+          if (item && y < item.y + item.height / 2) { at = i; break }
+        }
+        root.dropIndex = at
+      }
+
       ColumnLayout {
         anchors.fill: parent
         spacing: Style.space(10)
 
         // ── Title and tabs ───────────────────────────────────────────────
         ColumnLayout {
-          id: top
+          id: head
           Layout.fillWidth: true
           spacing: Style.space(10)
 
@@ -415,7 +502,7 @@ Panel {
                 radius: Style.space(6)
                 color: root.hover
                 opacity: titleHover.hovered ? 1 : 0
-                Behavior on opacity { NumberAnimation { duration: 90 } }
+                Behavior on opacity { NumberAnimation { duration: root.fade } }
               }
 
               HoverHandler { id: titleHover }
@@ -458,7 +545,7 @@ Panel {
               implicitWidth: demoLabel.implicitWidth + Style.space(10)
               implicitHeight: Style.space(18)
               radius: Style.space(4)
-              color: root.palette.tags.flat.fill
+              color: root.colors.tags.flat.fill
               Text {
                 textFormat: Text.PlainText
                 id: demoLabel
@@ -468,7 +555,7 @@ Panel {
                 font.pixelSize: Style.space(9)
                 font.bold: true
                 font.letterSpacing: 0.6
-                color: root.palette.tags.flat.label
+                color: root.colors.tags.flat.label
               }
             }
 
@@ -482,15 +569,17 @@ Panel {
               Repeater {
                 model: 8
                 Rectangle {
+                  id: dot
+                  required property int index
                   width: Style.space(2.5)
                   height: width
                   radius: width / 2
                   color: root.muted
-                  opacity: 0.25 + 0.75 * (index / 7)
+                  opacity: 0.25 + 0.75 * (dot.index / 7)
                   x: spinner.width / 2 - width / 2
-                     + Math.cos(index * Math.PI / 4) * (spinner.width / 2 - width / 2)
+                     + Math.cos(dot.index * Math.PI / 4) * (spinner.width / 2 - width / 2)
                   y: spinner.height / 2 - height / 2
-                     + Math.sin(index * Math.PI / 4) * (spinner.height / 2 - height / 2)
+                     + Math.sin(dot.index * Math.PI / 4) * (spinner.height / 2 - height / 2)
                 }
               }
 
@@ -499,7 +588,7 @@ Panel {
                 to: 360
                 duration: 1200
                 loops: Animation.Infinite
-                running: spinner.visible
+                running: spinner.visible && root.opened
               }
             }
 
@@ -533,7 +622,9 @@ Panel {
               model: root.views
 
               delegate: Item {
-                readonly property bool current: root.view === modelData.key
+                id: tab
+                required property var modelData
+                readonly property bool current: root.view === tab.modelData.key
                 Layout.fillWidth: true
                 implicitHeight: Style.space(30)
 
@@ -542,16 +633,16 @@ Panel {
                   radius: Style.space(6)
                   color: root.hover
                   opacity: parent.current ? 1 : (tabHover.hovered ? 0.5 : 0)
-                  Behavior on opacity { NumberAnimation { duration: 90 } }
+                  Behavior on opacity { NumberAnimation { duration: root.fade } }
                 }
 
                 HoverHandler { id: tabHover }
-                TapHandler { onTapped: root.showView(modelData.key) }
+                TapHandler { onTapped: root.showView(tab.modelData.key) }
 
                 Text {
                   textFormat: Text.PlainText
                   anchors.centerIn: parent
-                  text: modelData.label
+                  text: tab.modelData.label
                   font.family: root.fontFamily
                   font.pixelSize: Style.space(12)
                   font.bold: parent.current
@@ -628,8 +719,8 @@ Panel {
           Text {
             textFormat: Text.PlainText
             Layout.fillWidth: true
-            visible: root.adding && (root.service.searchError !== ""
-              || (searchField.text.trim() !== "" && !root.service.searching && root.searchRows.length === 0))
+            visible: root.adding && (root.service.searchError !== "" || (root.searchRows.length === 0
+              && searchField.text.trim() !== "" && searchField.text.trim() === root.service.searchAnswered))
             text: root.service.searchError || "Nothing on TradingView matches that."
             wrapMode: Text.WordWrap
             font.family: root.fontFamily
@@ -675,7 +766,7 @@ Panel {
               implicitWidth: connectLabel.implicitWidth + Style.space(28)
               implicitHeight: Style.space(32)
               radius: Style.space(7)
-              color: root.palette.tags.accent.fill
+              color: root.colors.tags.accent.fill
               opacity: connectHover.hovered ? 0.88 : 1
               HoverHandler { id: connectHover }
               TapHandler { onTapped: root.service.connectQuestflow() }
@@ -687,7 +778,7 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.space(12)
                 font.bold: true
-                color: root.palette.tags.accent.label
+                color: root.colors.tags.accent.label
               }
             }
             Text {
@@ -789,6 +880,9 @@ Panel {
             id: listScroll
             Layout.fillWidth: true
             Layout.fillHeight: true
+            // Said outright, because a layout takes an empty list's height to be
+            // whatever it was when it first emptied: the panel would stay tall.
+            Layout.preferredHeight: listColumn.implicitHeight
             clip: true
 
             // A drag is a reorder, not a scroll.
@@ -806,11 +900,19 @@ Panel {
               width: Math.max(0, parent.width - Style.space(10))
               spacing: Style.space(4)
 
+              // Each list's model is how many rows it has, and a row looks its
+              // own up by index. Given the rows themselves, a Repeater would
+              // destroy and rebuild every one at each tick of a price, taking
+              // the hover, the press or the drag on it along.
+
               // ── Search results ─────────────────────────────────────────
               Repeater {
-                model: root.adding ? root.searchRows : []
+                model: root.adding ? root.searchRows.length : 0
 
                 delegate: Item {
+                  id: resultRow
+                  required property int index
+                  readonly property var entry: root.searchRows[resultRow.index] || ({})
                   Layout.fillWidth: true
                   implicitHeight: Style.space(40)
 
@@ -820,13 +922,13 @@ Panel {
                     anchors.rightMargin: -Style.space(6)
                     radius: Style.space(6)
                     color: root.hover
-                    opacity: index === root.searchIndex || resultHover.hovered ? 1 : 0
+                    opacity: resultRow.index === root.searchIndex || resultHover.hovered ? 1 : 0
                   }
                   HoverHandler {
                     id: resultHover
-                    onHoveredChanged: if (hovered) root.searchIndex = index
+                    onHoveredChanged: if (hovered) root.searchIndex = resultRow.index
                   }
-                  TapHandler { onTapped: root.commitAdd(index) }
+                  TapHandler { onTapped: root.commitAdd(resultRow.index) }
 
                   RowLayout {
                     anchors.fill: parent
@@ -840,7 +942,7 @@ Panel {
                         spacing: Style.space(6)
                         Text {
                           textFormat: Text.PlainText
-                          text: modelData ? modelData.display : ""
+                          text: resultRow.entry.display || ""
                           font.family: root.fontFamily
                           font.pixelSize: Style.space(13)
                           font.bold: true
@@ -848,7 +950,7 @@ Panel {
                         }
                         Text {
                           textFormat: Text.PlainText
-                          text: modelData ? modelData.exchange : ""
+                          text: resultRow.entry.exchange || ""
                           font.family: root.fontFamily
                           font.pixelSize: Style.space(9)
                           color: root.muted
@@ -858,7 +960,7 @@ Panel {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
                         elide: Text.ElideRight
-                        text: modelData ? modelData.name : ""
+                        text: resultRow.entry.name || ""
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(10)
                         color: root.muted
@@ -866,7 +968,7 @@ Panel {
                     }
                     Text {
                       textFormat: Text.PlainText
-                      text: modelData ? modelData.type : ""
+                      text: resultRow.entry.type || ""
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(10)
                       color: root.muted
@@ -874,11 +976,11 @@ Panel {
                     Text {
                       textFormat: Text.PlainText
                       text: "Add"
-                      visible: index === root.searchIndex
+                      visible: resultRow.index === root.searchIndex
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(11)
                       font.bold: true
-                      color: root.palette.accent
+                      color: root.colors.accent
                     }
                   }
                 }
@@ -891,38 +993,40 @@ Panel {
               // off the list.
               Repeater {
                 id: watchRepeater
-                model: root.view === "watchlist" && !root.adding ? root.watchRows : []
+                model: root.view === "watchlist" && !root.adding ? root.watchRows.length : 0
 
                 delegate: Item {
                   id: watchRow
-                  readonly property bool dragged: root.dragFrom === index
+                  required property int index
+                  readonly property var entry: root.watchRows[watchRow.index] || ({})
+                  readonly property bool dragged: root.dragFrom === watchRow.index
                   readonly property bool lit: dragged || (root.dragFrom < 0
-                    && (index === root.selectedIndex || watchHover.hovered))
+                    && (watchRow.index === root.selectedIndex || watchHover.hovered))
                   Layout.fillWidth: true
-                  implicitHeight: modelData && modelData.header ? Style.space(26) : Style.space(40)
+                  implicitHeight: watchRow.entry.header ? Style.space(26) : Style.space(40)
                   opacity: dragged ? 0.5 : 1
 
                   // Where the dragged row will land: above this row, or below
                   // the last one.
                   Rectangle {
-                    visible: root.dragFrom >= 0 && (root.dropIndex === index
-                      || (root.dropIndex === root.watchRows.length && index === root.watchRows.length - 1))
+                    visible: root.dragFrom >= 0 && (root.dropIndex === watchRow.index
+                      || (root.dropIndex === root.watchRows.length && watchRow.index === root.watchRows.length - 1))
                     anchors.left: parent.left
                     anchors.right: parent.right
-                    y: root.dropIndex === index ? -Style.space(3) : parent.height + Style.space(1)
+                    y: root.dropIndex === watchRow.index ? -Style.space(3) : parent.height + Style.space(1)
                     height: Style.space(2)
                     radius: height / 2
-                    color: root.palette.accent
+                    color: root.colors.accent
                     z: 2
                   }
 
                   Text {
                     textFormat: Text.PlainText
-                    visible: !!modelData && !!modelData.header
+                    visible: !!watchRow.entry.header
                     anchors.left: parent.left
                     anchors.bottom: parent.bottom
                     anchors.bottomMargin: Style.space(4)
-                    text: modelData && modelData.header ? modelData.name.toUpperCase() : ""
+                    text: (watchRow.entry.name || "").toUpperCase()
                     font.family: root.fontFamily
                     font.pixelSize: Style.space(10)
                     font.bold: true
@@ -935,24 +1039,24 @@ Panel {
                     anchors.leftMargin: -Style.space(6)
                     anchors.rightMargin: -Style.space(6)
                     radius: Style.space(6)
-                    visible: !!modelData && !modelData.header
+                    visible: !watchRow.entry.header
                     color: root.hover
                     opacity: watchRow.lit ? 1 : 0
-                    Behavior on opacity { NumberAnimation { duration: 90 } }
+                    Behavior on opacity { NumberAnimation { duration: root.fade } }
                   }
 
                   HoverHandler {
                     id: watchHover
-                    enabled: !!modelData && !modelData.header
-                    onHoveredChanged: if (hovered) root.selectedIndex = index
+                    enabled: !watchRow.entry.header
+                    onPointChanged: if (hovered) keyCatcher.pointAt(watchRow.index, point.scenePosition)
                   }
                   TapHandler {
-                    enabled: !!modelData && !modelData.header
-                    onTapped: root.activate(modelData)
+                    enabled: !watchRow.entry.header
+                    onTapped: root.activate(watchRow.entry)
                   }
 
                   RowLayout {
-                    visible: !modelData || !modelData.header
+                    visible: !watchRow.entry.header
                     anchors.fill: parent
                     spacing: Style.space(6)
 
@@ -979,9 +1083,12 @@ Panel {
                         target: null
                         xAxis.enabled: false
                         grabPermissions: PointerHandler.CanTakeOverFromAnything
-                        onActiveChanged: active ? root.dragStart(index) : root.dragEnd()
-                        onCentroidChanged: if (active)
-                          root.dragMove(grip.mapToItem(listColumn, 0, centroid.position.y).y)
+                        onActiveChanged: active ? root.dragStart(watchRow.index) : root.dragEnd()
+                        onCentroidChanged: {
+                          if (!active) return
+                          keyCatcher.pointer = centroid.scenePosition
+                          keyCatcher.dragMove(grip.mapToItem(listColumn, 0, centroid.position.y).y)
+                        }
                       }
                     }
 
@@ -994,7 +1101,7 @@ Panel {
                         spacing: Style.space(6)
                         Text {
                           textFormat: Text.PlainText
-                          text: modelData && modelData.display ? modelData.display : ""
+                          text: watchRow.entry.display || ""
                           font.family: root.fontFamily
                           font.pixelSize: Style.space(13)
                           font.bold: true
@@ -1004,7 +1111,7 @@ Panel {
                           textFormat: Text.PlainText
                           Layout.fillWidth: true
                           elide: Text.ElideRight
-                          text: modelData && modelData.exchange ? modelData.exchange : ""
+                          text: watchRow.entry.exchange || ""
                           font.family: root.fontFamily
                           font.pixelSize: Style.space(9)
                           color: root.muted
@@ -1013,7 +1120,7 @@ Panel {
                       Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
-                        text: modelData && modelData.name ? modelData.name : ""
+                        text: watchRow.entry.name || ""
                         elide: Text.ElideRight
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(10)
@@ -1023,15 +1130,15 @@ Panel {
 
                     Text {
                       textFormat: Text.PlainText
-                      text: modelData ? Model.formatPrice(modelData.last) : ""
+                      text: Model.formatPrice(watchRow.entry.last)
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(13)
-                      color: modelData && modelData.hasQuote === true ? root.text : root.muted
+                      color: watchRow.entry.hasQuote === true ? root.text : root.muted
                     }
 
                     Rectangle {
-                      readonly property var tag: root.tagFor(modelData ? modelData.changePct : 0)
-                      visible: !!modelData && modelData.hasQuote === true
+                      readonly property var tag: root.tagFor(watchRow.entry.changePct)
+                      visible: watchRow.entry.hasQuote === true
                       implicitWidth: Math.max(Style.space(62), watchPct.implicitWidth + Style.space(12))
                       implicitHeight: Style.space(20)
                       radius: Style.space(5)
@@ -1040,7 +1147,7 @@ Panel {
                         textFormat: Text.PlainText
                         id: watchPct
                         anchors.centerIn: parent
-                        text: modelData ? Model.formatPercent(modelData.changePct) : ""
+                        text: Model.formatPercent(watchRow.entry.changePct)
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(11)
                         font.bold: true
@@ -1056,7 +1163,7 @@ Panel {
                       Rectangle {
                         anchors.fill: parent
                         radius: width / 2
-                        color: removeHover.hovered ? root.palette.tags.down.fill : "transparent"
+                        color: removeHover.hovered ? root.colors.tags.down.fill : "transparent"
                         visible: watchRow.lit
                       }
                       Text {
@@ -1067,12 +1174,12 @@ Panel {
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(14)
                         font.bold: true
-                        color: removeHover.hovered ? root.palette.tags.down.label : root.muted
+                        color: removeHover.hovered ? root.colors.tags.down.label : root.muted
                       }
                       HoverHandler { id: removeHover }
                       TapHandler {
                         onTapped: {
-                          root.selectedIndex = index
+                          root.selectedIndex = watchRow.index
                           root.removeSelected()
                         }
                       }
@@ -1083,9 +1190,13 @@ Panel {
 
               // ── Signals: trading news for the watchlist ────────────────
               Repeater {
-                model: root.view === "signals" ? root.newsRows : []
+                id: newsRepeater
+                model: root.view === "signals" ? root.newsRows.length : 0
 
                 delegate: Item {
+                  id: newsRow
+                  required property int index
+                  readonly property var entry: root.newsRows[newsRow.index] || ({})
                   Layout.fillWidth: true
                   implicitHeight: newsColumn.implicitHeight + Style.space(12)
 
@@ -1095,15 +1206,15 @@ Panel {
                     anchors.rightMargin: -Style.space(6)
                     radius: Style.space(6)
                     color: root.hover
-                    opacity: index === root.selectedIndex || newsHover.hovered ? 1 : 0
-                    Behavior on opacity { NumberAnimation { duration: 90 } }
+                    opacity: newsRow.index === root.selectedIndex || newsHover.hovered ? 1 : 0
+                    Behavior on opacity { NumberAnimation { duration: root.fade } }
                   }
 
                   HoverHandler {
                     id: newsHover
-                    onHoveredChanged: if (hovered) root.selectedIndex = index
+                    onPointChanged: if (hovered) keyCatcher.pointAt(newsRow.index, point.scenePosition)
                   }
-                  TapHandler { onTapped: root.activate(modelData) }
+                  TapHandler { onTapped: root.activate(newsRow.entry) }
 
                   ColumnLayout {
                     id: newsColumn
@@ -1118,11 +1229,11 @@ Panel {
 
                       // Breaking is the only thing loud enough for a fill.
                       Rectangle {
-                        visible: !!modelData && modelData.urgency <= 1
+                        visible: newsRow.entry.urgency <= 1
                         implicitWidth: breakingLabel.implicitWidth + Style.space(8)
                         implicitHeight: Style.space(15)
                         radius: Style.space(3)
-                        color: root.palette.tags.down.fill
+                        color: root.colors.tags.down.fill
                         Text {
                           textFormat: Text.PlainText
                           id: breakingLabel
@@ -1131,21 +1242,21 @@ Panel {
                           font.family: root.fontFamily
                           font.pixelSize: Style.space(8)
                           font.bold: true
-                          color: root.palette.tags.down.label
+                          color: root.colors.tags.down.label
                         }
                       }
                       Text {
                         textFormat: Text.PlainText
-                        text: modelData && modelData.symbols ? modelData.symbols.slice(0, 3).join("  ") : ""
+                        text: (newsRow.entry.symbols || []).slice(0, 3).join("  ")
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(10)
                         font.bold: true
-                        color: root.palette.accent
+                        color: root.colors.accent
                       }
                       Item { Layout.fillWidth: true }
                       Text {
                         textFormat: Text.PlainText
-                        text: modelData ? Model.ago(modelData.published, root.now) : ""
+                        text: Model.ago(newsRow.entry.published, root.now)
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(10)
                         color: root.muted
@@ -1155,7 +1266,7 @@ Panel {
                     Text {
                       textFormat: Text.PlainText
                       Layout.fillWidth: true
-                      text: modelData ? modelData.title : ""
+                      text: newsRow.entry.title || ""
                       wrapMode: Text.WordWrap
                       maximumLineCount: 2
                       elide: Text.ElideRight
@@ -1167,7 +1278,7 @@ Panel {
 
                     Text {
                       textFormat: Text.PlainText
-                      text: modelData ? modelData.source : ""
+                      text: newsRow.entry.source || ""
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(10)
                       color: root.muted
@@ -1178,14 +1289,19 @@ Panel {
 
               // ── Positions ──────────────────────────────────────────────
               Repeater {
-                model: root.view === "positions" && root.service.connected ? root.positionRows : []
+                id: positionRepeater
+                model: root.view === "positions" && root.service.connected ? root.positionRows.length : 0
 
                 delegate: Item {
+                  id: positionRow
+                  required property int index
+                  readonly property var entry: root.positionRows[positionRow.index] || ({})
+                  readonly property var spark: entry.spark || []
                   Layout.fillWidth: true
-                  implicitHeight: modelData && modelData.header ? Style.space(30) : Style.space(42)
+                  implicitHeight: positionRow.entry.header ? Style.space(30) : Style.space(42)
 
                   RowLayout {
-                    visible: !!modelData && !!modelData.header
+                    visible: !!positionRow.entry.header
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
@@ -1194,7 +1310,7 @@ Panel {
 
                     Text {
                       textFormat: Text.PlainText
-                      text: modelData && modelData.header ? modelData.name.toUpperCase() : ""
+                      text: (positionRow.entry.name || "").toUpperCase()
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(10)
                       font.bold: true
@@ -1205,7 +1321,7 @@ Panel {
                       textFormat: Text.PlainText
                       Layout.fillWidth: true
                       elide: Text.ElideRight
-                      text: modelData && modelData.header ? modelData.label : ""
+                      text: positionRow.entry.label || ""
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(10)
                       color: root.muted
@@ -1213,18 +1329,18 @@ Panel {
                     }
                     Text {
                       textFormat: Text.PlainText
-                      text: modelData && modelData.header ? Model.formatCompactMoney(modelData.equity) : ""
+                      text: Model.formatCompactMoney(positionRow.entry.equity)
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(10)
                       color: root.muted
                     }
                     Text {
                       textFormat: Text.PlainText
-                      text: modelData && modelData.header ? Model.formatPercent(modelData.dayPnlPct) : ""
+                      text: Model.formatPercent(positionRow.entry.dayPnlPct)
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(10)
                       font.bold: true
-                      color: root.colorFor(modelData ? modelData.dayPnlPct : 0)
+                      color: root.colorFor(positionRow.entry.dayPnlPct)
                     }
                   }
 
@@ -1233,24 +1349,24 @@ Panel {
                     anchors.leftMargin: -Style.space(6)
                     anchors.rightMargin: -Style.space(6)
                     radius: Style.space(6)
-                    visible: !!modelData && !modelData.header
+                    visible: !positionRow.entry.header
                     color: root.hover
-                    opacity: index === root.selectedIndex || posHover.hovered ? 1 : 0
-                    Behavior on opacity { NumberAnimation { duration: 90 } }
+                    opacity: positionRow.index === root.selectedIndex || posHover.hovered ? 1 : 0
+                    Behavior on opacity { NumberAnimation { duration: root.fade } }
                   }
 
                   HoverHandler {
                     id: posHover
-                    enabled: !!modelData && !modelData.header
-                    onHoveredChanged: if (hovered) root.selectedIndex = index
+                    enabled: !positionRow.entry.header
+                    onPointChanged: if (hovered) keyCatcher.pointAt(positionRow.index, point.scenePosition)
                   }
                   TapHandler {
-                    enabled: !!modelData && !modelData.header
-                    onTapped: root.activate(modelData)
+                    enabled: !positionRow.entry.header
+                    onTapped: root.activate(positionRow.entry)
                   }
 
                   RowLayout {
-                    visible: !modelData || !modelData.header
+                    visible: !positionRow.entry.header
                     anchors.fill: parent
                     spacing: Style.space(8)
 
@@ -1261,7 +1377,7 @@ Panel {
                       Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
-                        text: modelData && modelData.title ? modelData.title : ""
+                        text: positionRow.entry.title || ""
                         elide: Text.ElideRight
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(13)
@@ -1271,7 +1387,7 @@ Panel {
                       Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
-                        text: modelData && modelData.subtitle ? modelData.subtitle : ""
+                        text: positionRow.entry.subtitle || ""
                         elide: Text.ElideRight
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(10)
@@ -1282,13 +1398,12 @@ Panel {
                     Sparkline {
                       // A market's question needs the room more than its
                       // odds need a shape.
-                      visible: !!modelData && modelData.kind !== "prediction"
-                        && !!modelData.spark && modelData.spark.length > 1
+                      visible: positionRow.entry.kind !== "prediction" && positionRow.spark.length > 1
                       Layout.preferredWidth: Style.space(44)
                       Layout.preferredHeight: Style.space(20)
-                      points: modelData && modelData.spark ? modelData.spark : []
-                      stroke: root.colorFor(modelData && modelData.spark && modelData.spark.length > 1
-                        ? modelData.spark[modelData.spark.length - 1] - modelData.spark[0] : 0)
+                      points: positionRow.entry.spark || []
+                      stroke: root.colorFor(positionRow.spark.length > 1
+                        ? positionRow.spark[positionRow.spark.length - 1] - positionRow.spark[0] : 0)
                     }
 
                     ColumnLayout {
@@ -1296,7 +1411,7 @@ Panel {
                       Text {
                         textFormat: Text.PlainText
                         Layout.alignment: Qt.AlignRight
-                        text: modelData ? Model.formatMoney(modelData.value) : ""
+                        text: Model.formatMoney(positionRow.entry.value)
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(12)
                         color: root.text
@@ -1304,15 +1419,15 @@ Panel {
                       Text {
                         textFormat: Text.PlainText
                         Layout.alignment: Qt.AlignRight
-                        text: modelData ? Model.formatMoney(modelData.pnl, true) : ""
+                        text: Model.formatMoney(positionRow.entry.pnl, true)
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(10)
-                        color: root.colorFor(modelData ? modelData.pnl : 0)
+                        color: root.colorFor(positionRow.entry.pnl)
                       }
                     }
 
                     Rectangle {
-                      readonly property var tag: root.tagFor(modelData ? modelData.pnlPct : 0)
+                      readonly property var tag: root.tagFor(positionRow.entry.pnlPct)
                       implicitWidth: Math.max(Style.space(62), pctLabel.implicitWidth + Style.space(12))
                       implicitHeight: Style.space(20)
                       radius: Style.space(5)
@@ -1321,7 +1436,7 @@ Panel {
                         textFormat: Text.PlainText
                         id: pctLabel
                         anchors.centerIn: parent
-                        text: modelData ? Model.formatPercent(modelData.pnlPct) : ""
+                        text: Model.formatPercent(positionRow.entry.pnlPct)
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(11)
                         font.bold: true

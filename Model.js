@@ -15,6 +15,69 @@ function parse(text) {
   }
 }
 
+// What went wrong, from a program's error output: a traceback ends with it.
+function lastLine(text) {
+  var lines = String(text || "").trim().split("\n")
+  return lines[lines.length - 1].trim()
+}
+
+// ── Edits to the watchlist, as they will look once the CLI has made them ────
+// Each gives a changed copy, or null when there is nothing to change.
+
+function editWatchlist(watchlist, change) {
+  if (!watchlist || !Array.isArray(watchlist.sections)) return null
+  var copy = JSON.parse(JSON.stringify(watchlist))
+  if (!change(copy.sections)) return null
+  copy.sections = copy.sections.filter(function (section) { return section.entries.length > 0 })
+  return copy
+}
+
+// Takes the symbol out of its section and gives its entry, or null.
+function takeOut(sections, symbol) {
+  for (var s = 0; s < sections.length; s++)
+    for (var e = 0; e < sections[s].entries.length; e++)
+      if (sections[s].entries[e].symbol === symbol) return sections[s].entries.splice(e, 1)[0]
+  return null
+}
+
+// A search result at the top of the list, its price still to come.
+function withSymbol(watchlist, found) {
+  return editWatchlist(watchlist, function (sections) {
+    for (var s = 0; s < sections.length; s++)
+      if (sections[s].entries.some(function (entry) { return entry.symbol === found.symbol })) return false
+    if (!sections.length) sections.push({ name: "", entries: [] })
+    sections[0].entries.unshift({ symbol: found.symbol, display: found.display, exchange: found.exchange,
+                                  name: found.name, last: null, change: null, changePct: null, found: true })
+    return true
+  })
+}
+
+function withoutSymbol(watchlist, symbol) {
+  return editWatchlist(watchlist, function (sections) { return takeOut(sections, symbol) !== null })
+}
+
+function withSymbolMoved(watchlist, symbol, anchor, after, section) {
+  return editWatchlist(watchlist, function (sections) {
+    var moving = takeOut(sections, symbol)
+    if (!moving) return false
+    for (var s = 0; s < sections.length; s++) {
+      var entries = sections[s].entries
+      if (!anchor && sections[s].name === section) {
+        entries.unshift(moving)
+        return true
+      }
+      for (var e = 0; anchor && e < entries.length; e++) {
+        if (entries[e].symbol !== anchor) continue
+        entries.splice(e + (after ? 1 : 0), 0, moving)
+        return true
+      }
+    }
+    return false
+  })
+}
+
+// ── Rows ────────────────────────────────────────────────────────────────────
+
 // The TradingView watchlist: section headers and symbols in one stream, so
 // the list does not have to nest. One unnamed section gets no header at all.
 function watchlistRows(watchlist) {
@@ -77,6 +140,7 @@ function positionRows(accounts) {
       var prediction = pos.kind === "prediction"
       out.push({
         header: false,
+        key: account.id + "/" + pos.symbol,
         symbol: pos.symbol,
         // A market's question is what you recognise it by; the outcome you
         // hold is the detail, so the two trade places on prediction rows.
@@ -98,6 +162,28 @@ function selectableIndexes(rows) {
   var out = []
   for (var i = 0; i < rows.length; i++) if (!rows[i].header) out.push(i)
   return out
+}
+
+// What a row is, whatever its place in the list: "" for a header or no row.
+function rowKey(row) {
+  return row && !row.header ? (row.key || row.symbol || row.id || "") : ""
+}
+
+// Where a row went in a list that has changed. One that is gone gives the row
+// that took its place, or the nearest above.
+function follow(rows, key, index) {
+  var picks = selectableIndexes(rows)
+  var nearest = -1
+  for (var i = 0; i < picks.length; i++) {
+    if (key && rowKey(rows[picks[i]]) === key) return picks[i]
+    if (nearest < 0 || picks[i] <= index) nearest = picks[i]
+  }
+  return nearest
+}
+
+// The symbols in order, to tell a list that moved from one that only ticked.
+function order(rows) {
+  return rows.map(function (row) { return row.header ? "#" + row.name : row.symbol }).join(",")
 }
 
 function decimals(price) {

@@ -1,32 +1,34 @@
-"""http_json must bound every remote body it reads, redirects included.
+"""http_json must bound every request: how many bytes it reads, redirects and
+compression included, and how long it takes, however slowly the bytes arrive.
 
 Run: python3 -m unittest discover -s tests
 """
 
+import gzip
 import http.server
-import importlib.machinery
-import importlib.util
 import threading
 import time
 import unittest
 import urllib.error
-from pathlib import Path
 
-BIN = Path(__file__).resolve().parent.parent / "bin" / "omatrade"
-loader = importlib.machinery.SourceFileLoader("omatrade", str(BIN))
-spec = importlib.util.spec_from_loader("omatrade", loader)
-omatrade = importlib.util.module_from_spec(spec)
-loader.exec_module(omatrade)
+from cli import omatrade
 
 HUGE = 1024 * 1024 * 1024  # declared, never actually sent in full
 CHUNK = b"x" * 65536
+DRIP_SEC = 0.05
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    sent = {}
-
     def log_message(self, *args):
         pass
+
+    def answer(self, body, **headers):
+        self.send_response(200)
+        for k, v in headers.items():
+            self.send_header(k.replace("_", "-"), v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def stream(self, status, headers, total):
         self.send_response(status)
@@ -41,17 +43,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sent += len(CHUNK)
         except OSError:
             pass
-        Handler.sent[self.path] = sent
+
+    def drip(self, data):
+        """Never silent for long, never done: no socket timeout ends this."""
+        try:
+            for byte in data:
+                self.wfile.write(bytes([byte]))
+                time.sleep(DRIP_SEC)
+        except OSError:
+            pass
 
     def do_GET(self):
         if self.path == "/ok":
-            body = b'{"ok": true}'
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.answer(b'{"ok": true}')
+        elif self.path == "/encoding":
+            asked = self.headers.get("Accept-Encoding", "")
+            self.answer(
+                gzip.compress(b'{"asked": "%s"}' % asked.encode()),
+                Content_Encoding="gzip",
+            )
         elif self.path == "/big":
             self.stream(200, {}, omatrade.MAX_RESPONSE_BYTES + len(CHUNK) * 4)
+        elif self.path == "/bomb":
+            self.answer(
+                gzip.compress(b" " * (omatrade.MAX_RESPONSE_BYTES * 8)),
+                Content_Encoding="gzip",
+            )
+        elif self.path == "/bad-gzip":
+            self.answer(b"not gzip at all", Content_Encoding="gzip")
+        elif self.path == "/cut-short":
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"ok":')
+        elif self.path == "/not-http":
+            self.wfile.write(b"hello\r\n\r\n")
+        elif self.path == "/deep":
+            self.answer(b"[" * 1_000_000)
+        elif self.path == "/drip-body":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            self.drip(b" " * 100_000)
+        elif self.path == "/drip-headers":
+            self.drip(b"HTTP/1.1 200 OK\r\nX-Slow: " + b"x" * 60_000)
         elif self.path.startswith("/redirect-big/"):
             code = int(self.path.rsplit("/", 1)[1])
             self.stream(code, {"Location": "/ok"}, HUGE)
@@ -70,6 +100,7 @@ class HttpJsonLimits(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server.daemon_threads = True
         cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
@@ -81,9 +112,39 @@ class HttpJsonLimits(unittest.TestCase):
     def test_small_response_parses(self):
         self.assertEqual(omatrade.http_json(self.base + "/ok"), {"ok": True})
 
+    def test_gzip_is_asked_for_and_unpacked(self):
+        self.assertEqual(omatrade.http_json(self.base + "/encoding"), {"asked": "gzip"})
+
     def test_oversized_response_refused(self):
         with self.assertRaises(ValueError):
             omatrade.http_json(self.base + "/big")
+
+    def test_oversized_gzip_refused_by_its_unpacked_size(self):
+        with self.assertRaisesRegex(ValueError, "response over"):
+            omatrade.http_json(self.base + "/bomb")
+
+    def test_slow_drip_ends_at_the_deadline(self):
+        for path in ("/drip-body", "/drip-headers"):
+            with self.subTest(path=path):
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    omatrade.http_json(self.base + path, timeout=0.5)
+                self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_requests_run_side_by_side(self):
+        started = time.monotonic()
+        waiting = [
+            omatrade.start_json(self.base + "/drip-body", timeout=0.5) for _ in range(6)
+        ]
+        for answer in waiting:
+            with self.assertRaises(TimeoutError):
+                answer()
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_broken_responses_are_errors_callers_handle(self):
+        for path in ("/bad-gzip", "/cut-short", "/not-http", "/deep"):
+            with self.subTest(path=path), self.assertRaises((OSError, ValueError)):
+                omatrade.http_json(self.base + path)
 
     def test_oversized_redirect_body_never_read(self):
         for code in (301, 302, 303, 307, 308):
