@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 import "ServiceHost.js" as ServiceHost
@@ -95,10 +96,12 @@ Panel {
     : (view === "positions" ? positionRows : watchRows)
   readonly property var totals: service.totals
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  // Panel, unlike BarWidget, does not carry the bar's orientation itself.
+  readonly property bool vertical: bar ? bar.vertical : false
 
-  readonly property var palette: Model.palette(service.colors, Color.popups.text, Color.popups.background)
+  readonly property var palette: Model.palette(service.colors, Commons.Color.popups.text, Commons.Color.popups.background)
   readonly property color text: palette.text
   readonly property color muted: palette.muted
   readonly property color hover: palette.hover

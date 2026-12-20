@@ -79,7 +79,7 @@ HTTP = urllib.request.build_opener(RefuseRedirect)
 
 
 def http_json(url, body=None, timeout=6):
-    headers = {"Origin": TV_ORIGIN, "User-Agent": "omatrade/0.3.4"}
+    headers = {"Origin": TV_ORIGIN, "User-Agent": "omatrade/0.3.5"}
     data = None
     if body is not None:
         data = json.dumps(body).encode()

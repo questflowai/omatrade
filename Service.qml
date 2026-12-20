@@ -1,7 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
+import qs.Commons as Commons
 import "Model.js" as Model
 
 // Polling omatrade for the watchlist, the news and the positions.
@@ -176,7 +176,7 @@ Item {
 
   // A theme switch is a new palette, and the CLI is what reads it.
   Connections {
-    target: Color
+    target: Commons.Color
     function onThemeShellValuesChanged() { Qt.callLater(root.refresh) }
   }
 
